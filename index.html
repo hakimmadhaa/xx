@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Hand Magic — Gesture Webcam</title>
+<!--
+  Hand Magic — deteksi gesture tangan via webcam (MediaPipe Hands)
+
+  CARA MENJALANKAN (macOS):
+  1. Simpan file ini sebagai index.html, mis. di ~/hand-gesture/
+  2. Buka Terminal di folder tersebut, lalu jalankan:
+        python3 -m http.server 8000
+  3. Buka di Chrome atau Safari: http://localhost:8000
+  4. Klik "Nyalakan Kamera" dan izinkan akses kamera.
+
+  Catatan:
+  - Kamera hanya bisa dipakai lewat localhost/HTTPS, bukan dibuka langsung (file://).
+  - Internet diperlukan saat pertama kali untuk memuat model & WASM dari CDN.
+  - Izin kamera: System Settings → Privacy & Security → Camera → aktifkan browser kamu.
+
+  Gesture:
+  - Love (dua tangan): telunjuk & jempol kedua tangan saling dekat → busur energi pink di antara tangan.
+  - Finger Heart: jempol & telunjuk membentuk hati → hati kecil + bintang berputar.
+  - Peace ✌️ → kembang api bintang.
+  - Thumbs Up 👍 → emoji + confetti.
+  - Open Palm 🖐️ → aura cahaya & partikel berputar.
+  - Fist ✊ → gelombang kejut + kilat listrik.
+  - Point ☝️ → jejak pelangi + bola cahaya di ujung telunjuk.
+  - OK 👌 → cincin + partikel berputar.
+  - Pinch 🤏 → cubit untuk menggeser hati; renggangkan untuk membesarkan.
+
+  Pintasan keyboard: D = landmark, H = panduan, C = bersihkan efek, S = simpan foto, Spasi = kamera on/off.
+-->
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#07050b;color:#fbeaf3;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+#video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1);filter:brightness(.7) saturate(1.2) contrast(1.05);display:none}
+#fx{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+.vignette{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse at center,transparent 45%,rgba(7,5,11,.85) 100%)}
+header{position:fixed;top:18px;left:22px;right:22px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;z-index:5;pointer-events:none}
+.brand h1{font-size:18px;font-weight:700;letter-spacing:.3px}
+.brand p{font-size:12px;opacity:.7;margin-top:3px}
+.actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;pointer-events:auto}
+button{font:inherit;font-size:13px;color:#fbeaf3;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);padding:8px 13px;border-radius:999px;cursor:pointer;backdrop-filter:blur(8px);transition:background .2s,border-color .2s}
+button:hover{background:rgba(255,255,255,.16)}
+button.on{background:#ff3d7f;border-color:#ff3d7f;color:#fff}
+#stats{position:fixed;left:22px;bottom:34px;font-size:12px;opacity:.6;z-index:5;font-family:ui-monospace,Menlo,monospace}
+#legend{position:fixed;right:22px;top:88px;width:270px;max-height:calc(100vh - 140px);overflow:auto;padding:14px;border-radius:16px;background:rgba(15,8,20,.72);border:1px solid rgba(255,255,255,.12);backdrop-filter:blur(12px);font-size:13px;z-index:5;display:none}
+#legend h3{font-size:13px;margin-bottom:8px;opacity:.8}
+#legend .row{display:flex;gap:10px;padding:6px 0;align-items:flex-start;border-top:1px solid rgba(255,255,255,.06)}
+#legend .e{width:26px;text-align:center;font-size:18px;flex:none}
+#legend small{opacity:.6;display:block;font-size:11px;margin-top:2px}
+#start{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:10;background:radial-gradient(circle at 50% 40%,#2a0f22,#07050b 70%)}
+#start.hidden{display:none}
+#start .card{text-align:center;max-width:440px;padding:36px}
+#start .big{font-size:64px;animation:beat 1.2s infinite;display:inline-block}
+#start h2{font-size:26px;margin:14px 0 8px}
+#start p{opacity:.75;line-height:1.55;font-size:14px}
+#start .primary{margin-top:22px;padding:13px 26px;font-size:15px;background:#ff3d7f;border-color:#ff3d7f;color:#fff}
+#start .note{font-size:12px;margin-top:16px;opacity:.5}
+#err{color:#ff9aa8;margin-top:14px;font-size:13px;min-height:18px}
+@keyframes beat{0%,100%{transform:scale(1)}15%{transform:scale(1.18)}30%{transform:scale(1)}45%{transform:scale(1.12)}}
+</style>
+</head>
+<body>
+
+<video id="video" playsinline muted autoplay></video>
+<canvas id="fx"></canvas>
+<div class="vignette"></div>
+
+<header>
+  <div class="brand">
+    <h1>✨ Hand Magic</h1>
+    <p id="status">Memuat model deteksi tangan…</p>
+  </div>
+  <div class="actions">
+    <button id="btnCam">Nyalakan kamera</button>
+    <button id="btnDebug" class="on">Landmark (D)</button>
+    <button id="btnLegend">Panduan (H)</button>
+    <button id="btnClear">Bersihkan (C)</button>
+    <button id="btnShot">Foto (S)</button>
+  </div>
+</header>
+
+<div id="legend">
+  <h3>Panduan gesture</h3>
+  <div id="legendList"></div>
+</div>
+
+
+<div id="stats">FPS -- · Tangan 0</div>
+
+<div id="start">
+  <div class="card">
+    <div class="big">✨</div>
+    <h2>Hand Magic</h2>
+    <p>Nyalakan kamera, lalu tunjukkan gesture tangan.<br>
+       Setiap gesture punya efek sendiri: coba <b>love</b> dengan dua tangan,
+       <b>peace</b> untuk kembang api, atau <b>open palm</b> untuk aura cahaya.</p>
+    <button id="btnStart" class="primary">Nyalakan Kamera</button>
+    <div id="err"></div>
+    <div class="note">Video diproses langsung di Mac kamu dan tidak diunggah ke mana pun.</div>
+  </div>
+</div>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const WASM_URL  = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+const STABLE_FRAMES = 5;   // gesture harus bertahan sekian frame sebelum dianggap valid
+const TAU = Math.PI * 2;
+
+const CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+                     [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+const META = {
+  none:        { label: "Menunggu tangan",   emoji: "·",   hint: "Tunjukkan tangan ke kamera" },
+  love:        { label: "Love (dua tangan)", emoji: "❤️",  hint: "Dekatkan telunjuk & jempol kedua tangan → busur energi" },
+  fingerheart: { label: "Finger Heart",      emoji: "🫶",  hint: "Jempol & telunjuk membentuk hati → bintang berputar" },
+  peace:       { label: "Peace",             emoji: "✌️",  hint: "Kembang api bintang dari jari" },
+  thumbsup:    { label: "Thumbs Up",         emoji: "👍",  hint: "Emoji & confetti melambung ke atas" },
+  palm:        { label: "Open Palm",         emoji: "🖐️", hint: "Aura cahaya & partikel berputar di telapak" },
+  fist:        { label: "Fist",              emoji: "✊",  hint: "Gelombang kejut & kilat listrik" },
+  point:       { label: "Point",             emoji: "☝️",  hint: "Jejak pelangi & bola cahaya di ujung telunjuk" },
+  ok:          { label: "OK",                emoji: "👌",  hint: "Cincin cahaya & partikel berputar" },
+  pinch:       { label: "Pinch",             emoji: "🤏",  hint: "Geser hati dengan cubitan; renggangkan untuk membesarkan" },
+};
+
+const PINK   = ["#ff3d7f", "#ff6fa3", "#ff1f5a", "#ffa6c9"];
+const GOLD   = ["#ffd166", "#fff1a8", "#ffffff", "#ffc2e0"];
+const CYAN   = ["#5ee6ff", "#a78bfa", "#7dd3fc", "#c4f1ff"];
+const CONFET = ["#ff3d7f", "#ffd166", "#5ee6ff", "#a78bfa", "#7CFFB2", "#ffffff"];
+const ELEC   = ["#c4f1ff", "#8fd8ff", "#ffffff"];
+
+/* ---------- helpers ---------- */
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const k = (dt, rate) => 1 - Math.exp(-rate * dt);     // lerp independen frame-rate
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+/* ---------- DOM ---------- */
+const video = $("video");
+const canvas = $("fx");
+const ctx = canvas.getContext("2d");
+const statusEl = $("status");
+const statsEl = $("stats"), errEl = $("err"), legendEl = $("legend");
+const btnCam = $("btnCam"), btnStart = $("btnStart"), btnDebug = $("btnDebug");
+const start = $("start");
+
+/* ---------- state ---------- */
+let landmarker = null, modelReady = false;
+let stream = null, running = false, debug = true;   // landmark langsung aktif
+let hands = [], prevHands = [];             // landmark ternormalisasi (0..1), sudah dihaluskan
+let lastVT = -1;
+
+// layout / koordinat
+let W = innerWidth, H = innerHeight, DPR = 1;
+let vw = 1280, vh = 720, cs = 1, ox = 0, oy = 0, ASPECT = 16 / 9;
+let layoutOnce = false;
+
+// stabilizer gesture
+let candName = "none", candCount = 0;
+let curName = "none", curInfo = { name: "none", hands: [] };
+
+// efek
+const parts = [], bolts = [], links = [];
+const trails = [[], []];                // jejak telunjuk, satu per tangan
+const pointTimer = [0, 0];
+const timers = { fh: 0, peace: 0, thumb: 0, palm: 0, fist: 0, fistBolt: 0, ok: 0, spark: 0,
+                 point: 0, love: 0, aura: 0, orbit: 0 };
+const grab = { x: 0, y: 0, tx: 0, ty: 0, size: 90, ts: 90, alpha: 0 };  // hati pinch (hanya saat dicubit)
+const fh = { x: 0, y: 0, size: 60, alpha: 0 };                          // finger heart
+const orbs = [{ x: 0, y: 0, alpha: 0 }, { x: 0, y: 0, alpha: 0 }];   // bola cahaya ujung telunjuk, per tangan                                   // bola cahaya ujung telunjuk
+const loveArc = { alpha: 0 };                                           // busur energi love dua tangan
+
+/* ---------- layout & koordinat ---------- */
+function layout() {
+  W = innerWidth; H = innerHeight;
+  DPR = Math.min(2, devicePixelRatio || 1);
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (video.videoWidth) { vw = video.videoWidth; vh = video.videoHeight; }
+  ASPECT = vw / vh;
+  cs = Math.max(W / vw, H / vh);                // meniru object-fit: cover
+  ox = (W - vw * cs) / 2;
+  oy = (H - vh * cs) / 2;
+  if (!layoutOnce) {
+    grab.x = grab.tx = W / 2; grab.y = grab.ty = H / 2;
+    layoutOnce = true;
+  }
+}
+addEventListener("resize", layout);
+video.addEventListener("loadedmetadata", layout);
+layout();
+
+// landmark (0..1) → koordinat layar; x di-mirror agar cocok dengan video yang di-mirror
+function toScreen(p) {
+  return { x: ox + (1 - p.x) * vw * cs, y: oy + p.y * vh * cs };
+}
+const pxu = () => vh * cs;                          // piksel per satuan tinggi normalized
+// jarak dalam satuan tinggi gambar (memperhitungkan aspect ratio)
+const d = (a, b) => Math.hypot((a.x - b.x) * ASPECT, a.y - b.y);
+const handScale = (lm) => Math.max(1e-4, d(lm[0], lm[9]));
+
+/* ---------- klasifikasi gesture ---------- */
+const up = (lm, tip, pip) => d(lm[tip], lm[0]) > d(lm[pip], lm[0]) * 1.1;
+
+function fingers(lm) {
+  return {
+    thumb:  d(lm[4], lm[5]) > d(lm[2], lm[5]) * 1.25,
+    index:  up(lm, 8, 6),
+    middle: up(lm, 12, 10),
+    ring:   up(lm, 16, 14),
+    pinky:  up(lm, 20, 18),
+  };
+}
+
+function singleGesture(lm) {
+  const f = fingers(lm);
+  const s = handScale(lm);
+  const pinch = d(lm[4], lm[8]) / s;
+  const curled = !f.middle && !f.ring && !f.pinky;
+
+  if (f.index && f.thumb && curled && pinch > 0.3 && pinch < 0.9) return "fingerheart";
+  if (pinch < 0.3 && f.middle && f.ring && f.pinky) return "ok";
+  if (pinch < 0.25 && f.index && curled) return "pinch";
+  if (f.thumb && !f.index && curled && lm[4].y < lm[2].y - 0.03) return "thumbsup";
+  if (f.index && f.middle && !f.ring && !f.pinky) return "peace";
+  if (f.index && f.middle && f.ring && f.pinky) return "palm";
+  if (f.index && curled) return "point";
+  if (!f.index && curled) return "fist";
+  return "none";
+}
+
+// love dua tangan: telunjuk kedua tangan berdekatan (atas) + jempol berdekatan (bawah)
+function isLove(A, B) {
+  const fa = fingers(A), fb = fingers(B);
+  if (!fa.index || !fb.index) return false;
+  if (fa.middle || fa.ring || fa.pinky || fb.middle || fb.ring || fb.pinky) return false;
+  const s = (handScale(A) + handScale(B)) / 2;
+  return d(A[8], B[8]) / s < 0.7 && d(A[4], B[4]) / s < 0.7;
+}
+
+function detect(list) {
+  if (list.length === 0) return { name: "none", hands: [] };
+  if (list.length >= 2 && isLove(list[0], list[1])) return { name: "love", hands: list };
+  for (const lm of list) {
+    const name = singleGesture(lm);
+    if (name !== "none") return { name, hands: [lm] };
+  }
+  return { name: "none", hands: list };
+}
+
+// titik acuan tiap gesture (dalam koordinat normalized)
+function keyPoint(name, info) {
+  const L = info.hands[0];
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  switch (name) {
+    case "love": {
+      const [A, B] = info.hands;
+      return { x: (A[4].x + A[8].x + B[4].x + B[8].x) / 4, y: (A[4].y + A[8].y + B[4].y + B[8].y) / 4 };
+    }
+    case "fingerheart": case "pinch": case "ok": return mid(L[4], L[8]);
+    case "peace": return mid(L[8], L[12]);
+    case "thumbsup": return L[4];
+    case "point": return L[8];
+    default: return L[9];
+  }
+}
+
+/* ---------- smoothing landmark (EMA) ---------- */
+function processHands(raw) {
+  const cur = raw.map((lm) => lm.map((p) => ({ x: p.x, y: p.y, z: p.z })));
+  cur.sort((a, b) => a[0].x - b[0].x);           // urutkan kiri → kanan agar slot stabil
+  hands = cur.map((lm, i) => {
+    const pv = prevHands[i];
+    if (!pv) return lm;
+    return lm.map((p, j) => ({
+      x: pv[j].x * 0.55 + p.x * 0.45,
+      y: pv[j].y * 0.55 + p.y * 0.45,
+      z: p.z,
+    }));
+  });
+  prevHands = hands;
+}
+
+/* ---------- stabilizer: gesture harus stabil STABLE_FRAMES frame ---------- */
+function stabilize(raw) {
+  if (raw.name === candName) candCount++;
+  else { candName = raw.name; candCount = 1; }
+
+  if (raw.name === curName) {
+    curInfo = raw;
+  } else if (candCount >= STABLE_FRAMES) {
+    curName = raw.name;
+    curInfo = raw;
+    onGestureChange();
+  }
+}
+
+function onGestureChange() {
+  if (curName === "none" || curInfo.hands.length === 0) return;
+
+  const p = toScreen(keyPoint(curName, curInfo));
+  switch (curName) {
+    case "love":
+      flash(p, 40, PINK);
+      break;
+    case "fingerheart":
+      flash(p, 18, PINK);
+      break;
+    case "peace":
+      fireworks(p);
+      break;
+    case "thumbsup":
+      spawnEmoji("👍", p, 96);
+      confetti(p, 50);
+      break;
+    case "fist":
+      for (let i = 0; i < 4; i++) bolt(p, rand(0, TAU), rand(120, 220));
+      break;
+    case "point":
+      flash(p, 14, CYAN);
+      break;
+    case "ok":
+      flash(p, 16, CYAN);
+      break;
+    case "pinch":
+      flash(p, 12, GOLD);
+      break;
+  }
+}
+
+/* ---------- partikel, cincin, kilat, jejak ---------- */
+function spawn(o) {
+  if (parts.length > 900) return;
+  const q = { x: 0, y: 0, vx: 0, vy: 0, g: 0, rot: 0, vr: 0, life: 1, size: 10,
+              color: "#fff", kind: "glow", char: "", glow: 12, drag: 0.6, ...o };
+  q.max = q.life;
+  parts.push(q);
+}
+
+// ledakan radial
+function burst(p, n, kind, colors, speed = [120, 360], g = 240) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), sp = rand(speed[0], speed[1]);
+    spawn({
+      x: p.x, y: p.y,
+      vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 80, g,
+      life: rand(0.8, 1.6), size: kind === "heart" ? rand(8, 16) : rand(5, 11),
+      color: pick(colors), kind, rot: rand(0, TAU), vr: rand(-5, 5), glow: 16,
+    });
+  }
+}
+
+// kilatan kecil (glow putih) di satu titik
+function flash(p, n, colors) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), sp = rand(60, 220);
+    spawn({ x: p.x, y: p.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rand(0.3, 0.6),
+            size: rand(1.5, 3.5), color: pick(colors), glow: 14, drag: 2 });
+  }
+}
+
+// kembang api: dua ledakan berurutan dengan warna berbeda
+function fireworks(p) {
+  burst(p, 46, "star", GOLD, [160, 420], 180);
+  setTimeout(() => burst({ x: p.x + rand(-40, 40), y: p.y - rand(20, 60) }, 30, "star", CONFET, [120, 300], 160), 220);
+}
+
+// confetti jatuh/melambung
+function confetti(p, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(-Math.PI * 0.85, -Math.PI * 0.15), sp = rand(200, 460);
+    spawn({ x: p.x, y: p.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, g: 380,
+            life: rand(1.6, 2.6), size: rand(6, 10), kind: "confetti", color: pick(CONFET),
+            rot: rand(0, TAU), vr: rand(-10, 10), glow: 0, drag: 1.4 });
+  }
+}
+
+// partikel berputar mengelilingi pusat (orbit)
+function orbit(c, n, radius, colors, speed = 2.2) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU);
+    const tang = speed * radius;
+    spawn({
+      x: c.x + Math.cos(a) * radius, y: c.y + Math.sin(a) * radius,
+      vx: -Math.sin(a) * tang, vy: Math.cos(a) * tang,
+      life: rand(0.7, 1.2), size: rand(2, 4.5), color: pick(colors), glow: 14, drag: 0.4,
+    });
+  }
+}
+
+function spawnEmoji(ch, p, size) {
+  spawn({ x: p.x, y: p.y, vx: rand(-20, 20), vy: -170, g: -40, life: 1.5,
+          size, kind: "emoji", char: ch, glow: 0, drag: 0.8 });
+}
+
+// kilat listrik bercabang dari titik p ke arah angle
+function bolt(p, angle, length) {
+  const pts = [{ x: p.x, y: p.y }];
+  const steps = 7;
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const j = (Math.random() - 0.5) * 26;
+    pts.push({
+      x: p.x + Math.cos(angle) * length * t + Math.cos(angle + Math.PI / 2) * j,
+      y: p.y + Math.sin(angle) * length * t + Math.sin(angle + Math.PI / 2) * j,
+    });
+  }
+  bolts.push({ pts, life: rand(0.12, 0.2), max: 0.2, color: pick(ELEC) });
+}
+
+function updateParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life -= dt;
+    if (p.life <= 0) { parts.splice(i, 1); continue; }
+    p.vy += p.g * dt;
+    const drag = Math.exp(-p.drag * dt);
+    p.vx *= drag; p.vy *= drag;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.vr * dt;
+  }
+  for (let i = bolts.length - 1; i >= 0; i--) {
+    bolts[i].life -= dt;
+    if (bolts[i].life <= 0) bolts.splice(i, 1);
+  }
+}
+
+/* ---------- logika gesture per frame ---------- */
+function runGesture(dt, now) {
+  const name = curName, info = curInfo;
+  const act = name !== "none" && info.hands.length > 0;
+  const L = info.hands[0];
+  const sc = pxu();
+
+  // Love dua tangan → busur energi antara telunjuk & jempol kedua tangan
+  loveArc.alpha = lerp(loveArc.alpha, name === "love" && act ? 1 : 0, k(dt, name === "love" && act ? 10 : 6));
+  if (name === "love" && act) {
+    const [A, B] = info.hands;
+    const pairs = [[A[8], B[8]], [A[4], B[4]]];
+    const cc = toScreen(keyPoint("love", info));
+    for (const [p1, p2] of pairs) {
+      const a = toScreen(p1), b = toScreen(p2);
+      // titik-titik sepanjang garis → partikel listrik kecil
+      if (Math.random() < 0.6) {
+        const t = Math.random();
+        spawn({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t,
+                vx: rand(-40, 40), vy: rand(-40, 40), life: rand(0.3, 0.6), size: rand(1.5, 3),
+                color: pick(PINK), glow: 12, drag: 1.5 });
+      }
+    }
+    timers.love -= dt;
+    if (timers.love <= 0) { timers.love = 0.05; orbit(cc, 3, 60 + Math.random() * 40, PINK, 1.6); }
+    links.length = 0;
+    links.push([toScreen(A[8]), toScreen(B[8])], [toScreen(A[4]), toScreen(B[4])]);
+  }
+
+  // Finger heart → hati kecil + bintang berputar
+  if (name === "fingerheart" && act) {
+    const c = toScreen(keyPoint(name, info));
+    fh.x = lerp(fh.x, c.x, k(dt, 20));
+    fh.y = lerp(fh.y, c.y, k(dt, 20));
+    fh.size = lerp(fh.size, clamp(handScale(L) * sc * 0.55, 30, 140), k(dt, 12));
+    fh.alpha = lerp(fh.alpha, 1, k(dt, 12));
+    timers.fh -= dt;
+    if (timers.fh <= 0) { timers.fh = 0.07; orbit(fh, 2, fh.size * 0.9, GOLD, 1.8); }
+  } else {
+    fh.alpha = lerp(fh.alpha, 0, k(dt, 8));
+  }
+
+  // Peace → kembang api kecil terus-menerus
+  if (name === "peace" && act) {
+    timers.peace -= dt;
+    if (timers.peace <= 0) { timers.peace = 0.09; burst(toScreen(keyPoint(name, info)), 3, "star", GOLD, [80, 240], 200); }
+  }
+
+  // Thumbs up → emoji jempol & confetti naik
+  if (name === "thumbsup" && act) {
+    timers.thumb -= dt;
+    if (timers.thumb <= 0) {
+      timers.thumb = 0.5;
+      const p = toScreen(keyPoint(name, info));
+      spawnEmoji("👍", p, 46);
+      confetti(p, 6);
+    }
+  }
+
+  // Open palm → aura cahaya: cincin pulsa + partikel berputar di telapak
+  if (name === "palm" && act) {
+    const c = toScreen(L[9]);
+    const s = handScale(L) * sc;
+    timers.aura -= dt;
+    timers.orbit -= dt;
+    if (timers.orbit <= 0) { timers.orbit = 0.04; orbit(c, 2, s * 0.9, CYAN, 1.4); }
+  }
+
+  // Fist → gelombang kejut berulang + kilat acak
+  if (name === "fist" && act) {
+    const c = toScreen(L[9]);
+    timers.fist -= dt;
+    timers.fistBolt -= dt;
+    if (timers.fistBolt <= 0) {
+      timers.fistBolt = rand(0.1, 0.25);
+      bolt(c, rand(0, TAU), rand(60, 160));
+    }
+  }
+
+  // Telunjuk: dihitung per tangan (lihat runPointers)
+  runPointers(dt, now);
+
+  // OK → cincin + partikel berputar
+  if (name === "ok" && act) {
+    const p = toScreen(keyPoint(name, info));
+    timers.ok -= dt;
+    timers.spark -= dt;
+    if (timers.spark <= 0) { timers.spark = 0.05; orbit(p, 2, 34, CYAN, 3.2); }
+  }
+
+  // Pinch → hati muncul & bisa digeser; hilang perlahan saat dilepas
+  if (name === "pinch" && act) {
+    const pinch = d(L[4], L[8]) / handScale(L);
+    const p = toScreen(keyPoint(name, info));
+    grab.tx = p.x; grab.ty = p.y;
+    grab.ts = 60 + 240 * clamp((pinch - 0.02) / 0.25, 0, 1);
+    grab.alpha = lerp(grab.alpha, 1, k(dt, 12));
+    timers.spark -= dt;
+    if (timers.spark <= 0) { timers.spark = 0.05; orbit({ x: grab.x, y: grab.y }, 2, grab.size * 0.7, GOLD, 1.5); }
+  } else {
+    grab.alpha = lerp(grab.alpha, 0, k(dt, 5));
+  }
+  grab.x = lerp(grab.x, grab.tx, k(dt, 14));
+  grab.y = lerp(grab.y, grab.ty, k(dt, 14));
+  grab.size = lerp(grab.size, grab.ts, k(dt, 10));
+}
+
+/* ---------- telunjuk: setiap tangan yang menunjuk punya jejak & bola sendiri ---------- */
+function runPointers(dt, now) {
+  for (let i = 0; i < 2; i++) {
+    const lm = hands[i];
+    const o = orbs[i];
+    if (lm && singleGesture(lm) === "point") {
+      const p = toScreen(lm[8]);
+      if (o.alpha < 0.05) { o.x = p.x; o.y = p.y; }
+      trails[i].push({ x: p.x, y: p.y, t: now });
+      o.x = lerp(o.x, p.x, k(dt, 30));
+      o.y = lerp(o.y, p.y, k(dt, 30));
+      o.alpha = lerp(o.alpha, 1, k(dt, 12));
+      pointTimer[i] -= dt;
+      if (pointTimer[i] <= 0) { pointTimer[i] = 0.05; flash({ x: o.x, y: o.y }, 2, CYAN); }
+    } else {
+      o.alpha = lerp(o.alpha, 0, k(dt, 8));
+    }
+  }
+}
+
+/* ---------- menggambar ---------- */
+function heartPath(size) {
+  const kk = size / 32;
+  ctx.beginPath();
+  for (let i = 0; i <= 64; i++) {
+    const t = (i / 64) * TAU;
+    const x = 16 * Math.pow(Math.sin(t), 3);
+    const y = -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+    const px = x * kk, py = y * kk - 6 * kk;   // pusatkan vertikal
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+
+function starPath(r) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rad = i % 2 ? r * 0.45 : r;
+    const a = (i * TAU) / 10 - Math.PI / 2;
+    const x = Math.cos(a) * rad, y = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+
+function drawHeart(x, y, size, color, alpha, glow = 20) {
+  if (alpha < 0.01) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
+  ctx.fillStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = glow;
+  heartPath(size);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawPart(p) {
+  const a = clamp(p.life / p.max, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.translate(p.x, p.y);
+  ctx.rotate(p.rot);
+  ctx.fillStyle = p.color;
+  ctx.shadowColor = p.color;
+  ctx.shadowBlur = p.glow;
+  switch (p.kind) {
+    case "heart": heartPath(p.size); ctx.fill(); break;
+    case "star":  starPath(p.size); ctx.fill(); break;
+    case "confetti":
+      ctx.shadowBlur = 0;
+      ctx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2);
+      break;
+    case "emoji":
+      ctx.shadowBlur = 0;
+      ctx.font = `${p.size}px "Apple Color Emoji","Segoe UI Emoji",sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(p.char, 0, 0);
+      break;
+    default:
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size, 0, TAU);
+      ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawTrail(now) {
+  trails.forEach((trail) => drawTrailOf(trail, now));
+}
+
+function drawTrailOf(trail, now) {
+  while (trail.length && now - trail[0].t > 1000) trail.shift();
+  for (let i = 1; i < trail.length; i++) {
+    const a = trail[i - 1], b = trail[i];
+    const alpha = Math.max(0, 1 - (now - b.t) / 1000);
+    ctx.save();
+    ctx.strokeStyle = `hsla(${(now / 12 + i * 3) % 360},100%,65%,${alpha})`;
+    ctx.shadowColor = ctx.strokeStyle;
+    ctx.shadowBlur = 18;
+    ctx.lineWidth = 2 + 7 * alpha;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+// busur energi love dua tangan: dua garis bergelombang + titik tengah berkilau
+function drawLoveArc(now) {
+  if (loveArc.alpha < 0.01 || links.length < 2) return;
+  ctx.save();
+  ctx.globalAlpha = loveArc.alpha;
+  ctx.lineCap = "round";
+  for (const [a, b] of links) {
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len, ny = dx / len;
+    const wave = Math.sin(now / 90) * 12;
+    ctx.strokeStyle = "#ff5fa2";
+    ctx.shadowColor = "#ff3d7f";
+    ctx.shadowBlur = 22;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.quadraticCurveTo(mx + nx * wave, my + ny * wave, b.x, b.y);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.fillStyle = "#fff";
+    ctx.shadowColor = "#ff9ac0";
+    ctx.shadowBlur = 26;
+    ctx.arc(mx, my, 4 + Math.sin(now / 80) * 1.5, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawBolts() {
+  for (const b of bolts) {
+    ctx.save();
+    ctx.globalAlpha = clamp(b.life / b.max, 0, 1);
+    ctx.strokeStyle = b.color;
+    ctx.shadowColor = "#8fd8ff";
+    ctx.shadowBlur = 16;
+    ctx.lineWidth = 2;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    b.pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawOrb(now) {
+  orbs.forEach((o) => drawOrbOf(o, now));
+}
+
+function drawOrbOf(orb, now) {
+  if (orb.alpha < 0.01) return;
+  const r = 10 + Math.sin(now / 90) * 2;
+  const g = ctx.createRadialGradient(orb.x, orb.y, 0, orb.x, orb.y, r * 3);
+  g.addColorStop(0, "rgba(255,255,255,.95)");
+  g.addColorStop(0.3, "rgba(94,230,255,.7)");
+  g.addColorStop(1, "rgba(94,230,255,0)");
+  ctx.save();
+  ctx.globalAlpha = orb.alpha;
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(orb.x, orb.y, r * 3, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawDebug() {
+  for (const lm of hands) {
+    const P = lm.map((p) => toScreen(p));
+    ctx.save();
+    ctx.strokeStyle = "rgba(120,255,200,.85)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (const [a, b] of CONNECTIONS) { ctx.moveTo(P[a].x, P[a].y); ctx.lineTo(P[b].x, P[b].y); }
+    ctx.stroke();
+    ctx.fillStyle = "#fff";
+    for (const p of P) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, TAU); ctx.fill(); }
+    ctx.restore();
+  }
+}
+
+function draw(now) {
+  ctx.clearRect(0, 0, W, H);
+  drawTrail(now);
+  drawLoveArc(now);
+
+  drawBolts();
+  drawOrb(now);
+
+  // hati pinch (hanya saat dicubit)
+  drawHeart(grab.x, grab.y, grab.size * (1 + 0.04 * Math.sin(now / 300)), "#ff3d7f", grab.alpha, 26);
+  drawHeart(fh.x, fh.y, fh.size * (1 + 0.1 * Math.sin(now / 150)), "#ff7ab0", fh.alpha, 28);
+
+  for (const p of parts) drawPart(p);
+  if (debug) drawDebug();
+}
+
+/* ---------- loop utama ---------- */
+let lastNow = performance.now(), fpsCount = 0, fpsTimer = 0, fpsShown = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, (now - lastNow) / 1000);
+  lastNow = now;
+
+  fpsCount++; fpsTimer += dt;
+  if (fpsTimer >= 0.5) {
+    fpsShown = Math.round(fpsCount / fpsTimer);
+    fpsCount = 0; fpsTimer = 0;
+    statsEl.textContent = `FPS ${fpsShown} · Tangan ${hands.length} · ${modelReady ? "model siap" : "memuat model"}`;
+  }
+
+  if (running && landmarker && video.readyState >= 2 && video.currentTime !== lastVT) {
+    lastVT = video.currentTime;
+    try {
+      const res = landmarker.detectForVideo(video, now);
+      processHands(res.landmarks || []);
+    } catch (e) {
+      console.warn("Deteksi gagal:", e);
+    }
+  }
+
+  const raw = running ? detect(hands) : { name: "none", hands: [] };
+  stabilize(raw);
+  runGesture(dt, now);
+  updateParts(dt);
+  draw(now);
+}
+
+/* ---------- kamera ---------- */
+function camError(e) {
+  switch (e && e.name) {
+    case "NotAllowedError":
+    case "SecurityError":
+      return "Izin kamera ditolak. Buka System Settings → Privacy & Security → Camera, lalu aktifkan browser ini.";
+    case "NotFoundError":
+    case "OverconstrainedError":
+      return "Kamera tidak ditemukan.";
+    case "NotReadableError":
+      return "Kamera sedang dipakai aplikasi lain (mis. Zoom atau FaceTime).";
+    default:
+      return "Gagal membuka kamera: " + (e && e.message ? e.message : e);
+  }
+}
+
+function setCamUI(on) {
+  btnCam.textContent = on ? "Matikan kamera" : "Nyalakan kamera";
+  btnCam.classList.toggle("on", on);
+}
+
+async function startCamera() {
+  errEl.textContent = "";
+  if (running) return;
+  if (!window.isSecureContext) {
+    errEl.textContent = "Buka lewat http://localhost (bukan file://) agar kamera bisa dipakai.";
+    return;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    video.style.display = "block";
+    await video.play();
+    running = true;
+    layout();
+    start.classList.add("hidden");
+    setCamUI(true);
+    statusEl.textContent = modelReady
+      ? "Kamera aktif · deteksi berjalan"
+      : "Kamera aktif · menunggu model deteksi…";
+  } catch (e) {
+    console.error(e);
+    errEl.textContent = camError(e);
+    stream = null;
+  }
+}
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null;
+  running = false;
+  hands = []; prevHands = [];
+  video.srcObject = null;
+  video.style.display = "none";
+  setCamUI(false);
+  statusEl.textContent = modelReady ? "Kamera mati. Nyalakan lagi untuk mulai." : statusEl.textContent;
+  candName = "none"; candCount = 0; curName = "none"; curInfo = { name: "none", hands: [] };
+}
+
+function toggleCam() { running ? stopCamera() : startCamera(); }
+
+/* ---------- foto ---------- */
+function screenshot() {
+  if (!running) return;
+  const c = document.createElement("canvas");
+  c.width = Math.round(W * DPR); c.height = Math.round(H * DPR);
+  const g = c.getContext("2d");
+  g.scale(DPR, DPR);
+  g.save();
+  g.translate(W, 0);
+  g.scale(-1, 1);                                  // video di-mirror seperti di layar
+  g.drawImage(video, ox, oy, vw * cs, vh * cs);
+  g.restore();
+  g.drawImage(canvas, 0, 0, W, H);
+  c.toBlob((blob) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `hand-magic-${Date.now()}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }, "image/png");
+}
+
+function clearFx() {
+  parts.length = 0; trails.forEach((t) => (t.length = 0)); bolts.length = 0;
+}
+
+/* ---------- UI ---------- */
+function toggleDebug() { debug = !debug; btnDebug.classList.toggle("on", debug); }
+function toggleLegend() { legendEl.style.display = legendEl.style.display === "block" ? "none" : "block"; }
+
+$("legendList").innerHTML = Object.entries(META)
+  .filter(([key]) => key !== "none")
+  .map(([, m]) => `<div class="row"><div class="e">${m.emoji}</div><div><b>${m.label}</b><small>${m.hint}</small></div></div>`)
+  .join("");
+
+btnCam.addEventListener("click", toggleCam);
+btnStart.addEventListener("click", startCamera);
+btnDebug.addEventListener("click", toggleDebug);
+$("btnLegend").addEventListener("click", toggleLegend);
+$("btnClear").addEventListener("click", clearFx);
+$("btnShot").addEventListener("click", screenshot);
+
+addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLButtonElement && e.key === " ") return;
+  const key = e.key.toLowerCase();
+  if (key === "d") toggleDebug();
+  else if (key === "h") toggleLegend();
+  else if (key === "c") clearFx();
+  else if (key === "s") screenshot();
+  else if (e.key === " ") { e.preventDefault(); toggleCam(); }
+});
+
+/* ---------- muat model ---------- */
+async function loadModel() {
+  try {
+    const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+    const options = (delegate) => ({
+      baseOptions: { modelAssetPath: MODEL_URL, delegate },
+      runningMode: "VIDEO",
+      numHands: 2,
+      minHandDetectionConfidence: 0.6,
+      minHandPresenceConfidence: 0.5,
+      minTrackingConfidence: 0.5,
+    });
+    try {
+      landmarker = await HandLandmarker.createFromOptions(vision, options("GPU"));
+    } catch (e) {
+      console.warn("GPU gagal, memakai CPU:", e);
+      landmarker = await HandLandmarker.createFromOptions(vision, options("CPU"));
+    }
+    modelReady = true;
+    statusEl.textContent = running
+      ? "Kamera aktif · deteksi berjalan"
+      : "Model siap. Nyalakan kamera untuk mulai.";
+  } catch (e) {
+    console.error(e);
+    statusEl.textContent = "Gagal memuat model. Periksa koneksi internet lalu muat ulang halaman.";
+  }
+}
+
+loadModel();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
